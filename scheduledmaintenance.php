@@ -1,508 +1,739 @@
 <?php
 /**
- * Scheduled Maintenance v1.3.0
- * Compatible PrestaShop 1.7, 8, 9
- * Sin overrides. Sin cron.
+ * Mantenimiento programado: cierra la tienda a la fecha y hora indicadas y, si se quiere,
+ * la vuelve a abrir sola. Compatible con PrestaShop 1.7, 8 y 9. Sin overrides.
  *
- * Mecanismo: hook actionFrontControllerSetMedia — se ejecuta en CADA petición
- * al frontend (incluso mantenimiento, incluso AJAX). Cuando llega la hora,
- * escribe PS_SHOP_ENABLE = 0 y hace redirect para que PS aplique mantenimiento.
+ * La programación se comprueba en cada página de la tienda (actionFrontControllerSetMedia),
+ * en la propia página de mantenimiento (displayMaintenance), en cada página del back-office
+ * (displayBackOfficeHeader) y, si está configurada, en la tarea programada.
+ *
+ * @author josra
  */
 
 if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-class ScheduledMaintenance extends Module
+require_once dirname(__FILE__) . '/classes/ScheduledmaintenanceUpdater.php';
+
+class Scheduledmaintenance extends Module
 {
+    /** El mantenimiento actual lo ha puesto (o asumido) la programación */
+    const STATE_RUNNING = 'running';
+
     public function __construct()
     {
-        $this->name          = 'scheduledmaintenance';
-        $this->tab           = 'administration';
-        $this->version       = '1.3.0';
-        $this->author        = 'Custom';
+        $this->name = 'scheduledmaintenance';
+        $this->tab = 'administration';
+        $this->version = '1.4.0';
+        $this->author = 'josra';
         $this->need_instance = 0;
-        $this->ps_versions_compliancy = ['min' => '1.7.0.0', 'max' => _PS_VERSION_];
-        $this->bootstrap     = true;
+        $this->ps_versions_compliancy = array('min' => '1.7.0.0', 'max' => _PS_VERSION_);
+        $this->bootstrap = true;
 
         parent::__construct();
 
-        $this->displayName   = $this->l('Mantenimiento Programado');
-        $this->description   = $this->l('Activa el modo mantenimiento en la fecha y hora exactas indicadas.');
+        $this->displayName = $this->l('Mantenimiento Programado');
+        $this->description = $this->l('Activa el modo mantenimiento en la fecha y hora indicadas y reabre la tienda al terminar.');
         $this->confirmUninstall = $this->l('¿Seguro que quieres desinstalar este módulo?');
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // INSTALL / UNINSTALL
-    // ─────────────────────────────────────────────────────────────
+    /* ------------------------------------------------------------------ */
+    /* Instalación                                                         */
+    /* ------------------------------------------------------------------ */
 
     public function install()
     {
-        // Generar token único fijo en la instalación
-        $token = bin2hex(random_bytes(16));
-
         return parent::install()
-            && $this->registerHook('actionFrontControllerSetMedia')
-            && $this->registerHook('displayBackOfficeHeader')
-            && Configuration::updateValue('SCHEDULED_MAINT_ENABLED',      0)
-            && Configuration::updateValue('SCHEDULED_MAINT_DATETIME',     '')
+            && $this->registerModuleHooks()
+            && $this->getUpdater()->registerHooks()
+            && Configuration::updateValue('SCHEDULED_MAINT_ENABLED', 0)
+            && Configuration::updateValue('SCHEDULED_MAINT_DATETIME', '')
             && Configuration::updateValue('SCHEDULED_MAINT_END_DATETIME', '')
             && Configuration::updateValue('SCHEDULED_MAINT_AUTO_DISABLE', 0)
-            && Configuration::updateValue('SCHEDULED_MAINT_IPS',          '')
-            && Configuration::updateValue('SCHEDULED_MAINT_CRON_TOKEN',   $token);
+            && Configuration::updateValue('SCHEDULED_MAINT_IPS', '')
+            && Configuration::updateValue('SCHEDULED_MAINT_STATE', '')
+            && $this->getCronToken() !== '';
     }
 
     public function uninstall()
     {
-        Configuration::deleteByName('SCHEDULED_MAINT_ENABLED');
-        Configuration::deleteByName('SCHEDULED_MAINT_DATETIME');
-        Configuration::deleteByName('SCHEDULED_MAINT_END_DATETIME');
-        Configuration::deleteByName('SCHEDULED_MAINT_AUTO_DISABLE');
-        Configuration::deleteByName('SCHEDULED_MAINT_IPS');
-        Configuration::deleteByName('SCHEDULED_MAINT_CRON_TOKEN');
+        $this->getUpdater()->notifyUninstall();
+
+        $keys = array(
+            'SCHEDULED_MAINT_ENABLED',
+            'SCHEDULED_MAINT_DATETIME',
+            'SCHEDULED_MAINT_END_DATETIME',
+            'SCHEDULED_MAINT_AUTO_DISABLE',
+            'SCHEDULED_MAINT_IPS',
+            'SCHEDULED_MAINT_STATE',
+            'SCHEDULED_MAINT_CRON_TOKEN',
+            'SCHEDULEDMAINTENANCE_UPD_TS',
+            'SCHEDULEDMAINTENANCE_UPD_INFO',
+            'SCHEDULEDMAINTENANCE_UPD_SU',
+            'SCHEDULEDMAINTENANCE_UPD_LT',
+        );
+        foreach ($keys as $key) {
+            Configuration::deleteByName($key);
+        }
 
         return parent::uninstall();
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // HOOK FRONTEND — se dispara en CADA petición al frontend
-    // ─────────────────────────────────────────────────────────────
+    /**
+     * Registra los hooks que falten (instalación, actualización y archivos subidos por FTP).
+     */
+    public function registerModuleHooks()
+    {
+        $ok = true;
+        foreach (array('actionFrontControllerSetMedia', 'displayMaintenance', 'displayBackOfficeHeader') as $hook) {
+            if (!$this->isRegisteredInHook($hook)) {
+                $ok = $this->registerHook($hook) && $ok;
+            }
+        }
 
+        return $ok;
+    }
+
+    public function getUpdater()
+    {
+        return new ScheduledmaintenanceUpdater($this);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Programación                                                        */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Aplica la programación de una tienda (null si no hay multitienda).
+     *
+     * @return string 'closed' o 'opened' si ha cambiado el estado de la tienda; '' si no
+     */
+    protected function applySchedule($idShop = null)
+    {
+        if (!(int) $this->getConf('SCHEDULED_MAINT_ENABLED', $idShop)) {
+            return '';
+        }
+
+        $now = time();
+        $start = $this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop);
+        if (!$start || $now < $start) {
+            return '';
+        }
+
+        $end = $this->getEndTimestamp($idShop);
+        $isOpen = (int) $this->getConf('PS_SHOP_ENABLE', $idShop) === 1;
+
+        // Ha terminado: se reabre y la programación queda consumida
+        if ($end && $now >= $end) {
+            $this->finishSchedule($idShop);
+            if ($isOpen) {
+                return '';
+            }
+            $this->setConf('PS_SHOP_ENABLE', 1, $idShop);
+            $this->log('Tienda reabierta: ha terminado el mantenimiento programado.', $idShop);
+
+            return 'opened';
+        }
+
+        // Ya se aplicó: si alguien ha reabierto la tienda a mano, no se vuelve a cerrar
+        if ($this->getConf('SCHEDULED_MAINT_STATE', $idShop) === self::STATE_RUNNING) {
+            return '';
+        }
+
+        if ($end) {
+            $this->setConf('SCHEDULED_MAINT_STATE', self::STATE_RUNNING, $idShop);
+        } else {
+            // Sin hora de fin no queda nada pendiente después de cerrar
+            $this->finishSchedule($idShop);
+        }
+
+        $this->allowIps($idShop);
+        if (!$isOpen) {
+            return '';
+        }
+        $this->setConf('PS_SHOP_ENABLE', 0, $idShop);
+        $this->log('Tienda en mantenimiento: ha llegado la hora programada.', $idShop);
+
+        return 'closed';
+    }
+
+    /**
+     * Tarea programada: aplica la programación de todas las tiendas y devuelve una línea por tienda.
+     */
+    public function runCron()
+    {
+        $lines = array();
+        foreach ($this->getActiveShops() as $idShop) {
+            $result = $this->applySchedule($idShop);
+            if ($result === 'closed') {
+                $text = 'mantenimiento ACTIVADO.';
+            } elseif ($result === 'opened') {
+                $text = 'mantenimiento terminado, tienda ABIERTA.';
+            } elseif (!(int) $this->getConf('SCHEDULED_MAINT_ENABLED', $idShop)) {
+                $text = 'no hay ningún mantenimiento programado.';
+            } elseif ($this->getConf('SCHEDULED_MAINT_STATE', $idShop) === self::STATE_RUNNING) {
+                $text = 'mantenimiento en curso hasta el ' . $this->formatDate($this->getEndTimestamp($idShop)) . '.';
+            } else {
+                $text = 'mantenimiento programado para el ' . $this->formatDate($this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop)) . '.';
+            }
+            $lines[] = date('d/m/Y H:i:s') . ($idShop ? ' - Tienda ' . (int) $idShop : '') . ' - ' . $text;
+        }
+
+        return implode("\n", $lines) . "\n";
+    }
+
+    public function isCronTokenValid($token)
+    {
+        return is_string($token) && hash_equals($this->getCronToken(), $token);
+    }
+
+    protected function getCronToken()
+    {
+        $token = (string) Configuration::getGlobalValue('SCHEDULED_MAINT_CRON_TOKEN');
+        if ($token === '') {
+            // Versiones anteriores podían guardarlo por tienda: se conserva para no romper las tareas ya creadas
+            $token = (string) Configuration::get('SCHEDULED_MAINT_CRON_TOKEN');
+            if ($token === '') {
+                $token = Tools::strtolower(Tools::passwdGen(32, 'RANDOM'));
+                $token = Tools::substr(hash('sha256', $token . uniqid('', true) . _COOKIE_KEY_), 0, 32);
+            }
+            Configuration::updateGlobalValue('SCHEDULED_MAINT_CRON_TOKEN', $token);
+        }
+
+        return $token;
+    }
+
+    /** La programación ya no tiene nada pendiente */
+    protected function finishSchedule($idShop)
+    {
+        $this->setConf('SCHEDULED_MAINT_ENABLED', 0, $idShop);
+        $this->setConf('SCHEDULED_MAINT_STATE', '', $idShop);
+    }
+
+    /**
+     * Añade las IP del módulo a las que ya tiene permitidas PrestaShop (sin quitar ninguna).
+     */
+    protected function allowIps($idShop)
+    {
+        $own = $this->splitIps($this->getConf('SCHEDULED_MAINT_IPS', $idShop));
+        if (!$own) {
+            return;
+        }
+        $current = $this->splitIps($this->getConf('PS_MAINTENANCE_IP', $idShop));
+        $this->setConf('PS_MAINTENANCE_IP', implode(',', array_values(array_unique(array_merge($current, $own)))), $idShop);
+    }
+
+    protected function log($message, $idShop)
+    {
+        PrestaShopLogger::addLog($this->name . ': ' . $message . ($idShop ? ' (tienda ' . (int) $idShop . ')' : ''), 1, null, 'Module', (int) $this->id, true);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Configuración por tienda                                            */
+    /* ------------------------------------------------------------------ */
+
+    protected function getConf($key, $idShop = null)
+    {
+        if (!$idShop) {
+            return Configuration::get($key);
+        }
+
+        return Configuration::get($key, null, (int) Shop::getGroupFromShop($idShop), (int) $idShop);
+    }
+
+    protected function setConf($key, $value, $idShop = null)
+    {
+        if (!$idShop) {
+            return Configuration::updateValue($key, $value);
+        }
+
+        return Configuration::updateValue($key, $value, false, (int) Shop::getGroupFromShop($idShop), (int) $idShop);
+    }
+
+    /** Tiendas que se están configurando: array(null) si no hay multitienda */
+    protected function getContextShops()
+    {
+        if (!Shop::isFeatureActive()) {
+            return array(null);
+        }
+        $shops = array_values(array_map('intval', Shop::getContextListShopID()));
+
+        return $shops ? $shops : array((int) $this->context->shop->id);
+    }
+
+    /** Tiendas en las que el módulo está activo: array(null) si no hay multitienda */
+    protected function getActiveShops()
+    {
+        if (!Shop::isFeatureActive()) {
+            return array(null);
+        }
+        $shops = array();
+        $rows = Db::getInstance()->executeS('SELECT `id_shop` FROM `' . _DB_PREFIX_ . 'module_shop` WHERE `id_module` = ' . (int) $this->id);
+        $existing = Shop::getShops(true, null, true);
+        foreach ($rows ? $rows : array() as $row) {
+            if (in_array((int) $row['id_shop'], array_map('intval', $existing), true)) {
+                $shops[] = (int) $row['id_shop'];
+            }
+        }
+
+        return $shops;
+    }
+
+    protected function getTimestamp($key, $idShop = null)
+    {
+        $raw = (string) $this->getConf($key, $idShop);
+
+        return $raw !== '' ? (int) strtotime($raw) : 0;
+    }
+
+    /** Hora de reapertura, o 0 si no se reabre sola */
+    protected function getEndTimestamp($idShop = null)
+    {
+        return (int) $this->getConf('SCHEDULED_MAINT_AUTO_DISABLE', $idShop) ? $this->getTimestamp('SCHEDULED_MAINT_END_DATETIME', $idShop) : 0;
+    }
+
+    protected function formatDate($timestamp)
+    {
+        return $timestamp ? date('d/m/Y H:i', $timestamp) : '';
+    }
+
+    protected function splitIps($value)
+    {
+        return array_values(array_unique(preg_split('/[\s,;]+/', (string) $value, -1, PREG_SPLIT_NO_EMPTY)));
+    }
+
+    /** IP suelta o rango (1.2.3.0/24), v4 o v6 */
+    protected function isValidIp($value)
+    {
+        $parts = explode('/', $value);
+        if (count($parts) > 2 || !filter_var($parts[0], FILTER_VALIDATE_IP)) {
+            return false;
+        }
+        if (!isset($parts[1])) {
+            return true;
+        }
+
+        return ctype_digit($parts[1]) && (int) $parts[1] >= 1 && (int) $parts[1] <= (strpos($parts[0], ':') !== false ? 128 : 32);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Hooks                                                               */
+    /* ------------------------------------------------------------------ */
+
+    /** Cada página de la tienda */
     public function hookActionFrontControllerSetMedia($params)
     {
-        if (!(int) Configuration::get('SCHEDULED_MAINT_ENABLED')) {
+        $this->applyInFront();
+    }
+
+    /** Página de mantenimiento: con la tienda cerrada es lo único que PrestaShop ejecuta en 1.7 y 8 */
+    public function hookDisplayMaintenance($params)
+    {
+        $this->applyInFront();
+
+        return '';
+    }
+
+    protected function applyInFront()
+    {
+        $changed = $this->applySchedule(Shop::isFeatureActive() ? (int) $this->context->shop->id : null);
+        if ($changed === '') {
             return;
         }
 
-        $startRaw = Configuration::get('SCHEDULED_MAINT_DATETIME');
-        if (empty($startRaw)) {
-            return;
-        }
-
-        $now         = time();
-        $start       = strtotime($startRaw);
-        $autoDisable = (int) Configuration::get('SCHEDULED_MAINT_AUTO_DISABLE');
-        $endRaw      = Configuration::get('SCHEDULED_MAINT_END_DATETIME');
-
-        // ── Aún no ha llegado la hora → no hacer nada ──
-        if ($now < $start) {
-            return;
-        }
-
-        // ── Ha llegado o pasado la hora de inicio ──
-
-        // Sub-caso: hay hora de fin y ya pasó → reabrir tienda
-        if ($autoDisable && !empty($endRaw) && $now >= strtotime($endRaw)) {
-            if ((int) Configuration::get('PS_SHOP_ENABLE') == 0) {
-                Configuration::updateValue('PS_SHOP_ENABLE', 1);
-                Configuration::updateValue('SCHEDULED_MAINT_ENABLED', 0);
-            }
-            return;
-        }
-
-        // Sub-caso normal: activar mantenimiento
-        if ((int) Configuration::get('PS_SHOP_ENABLE') == 1) {
-            // Guardar IPs si se configuraron
-            $ips = trim((string) Configuration::get('SCHEDULED_MAINT_IPS'));
-            if ($ips !== '') {
-                Configuration::updateValue('PS_MAINTENANCE_IP', $ips);
-            }
-
-            // Activar mantenimiento en BD
-            Configuration::updateValue('PS_SHOP_ENABLE', 0);
-
-            // Redirigir para que PrestaShop lea el nuevo valor y muestre la página de mantenimiento
-            header('Location: ' . Tools::getShopDomainSsl(true) . __PS_BASE_URI__);
+        // Se recarga la misma página para que PrestaShop la sirva con el estado nuevo. Un envío
+        // de datos (un pedido, el aviso de un banco) o una llamada AJAX no se cortan a medias.
+        $isGet = isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'GET';
+        $isAjax = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) || Tools::getValue('ajax');
+        if ($isGet && !$isAjax && !headers_sent()) {
+            header('Cache-Control: no-store, no-cache, must-revalidate');
+            header('Location: ' . Tools::getShopDomainSsl(true) . $_SERVER['REQUEST_URI'], true, 302);
             exit;
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // HOOK BACKOFFICE — barra fija inferior, no rompe layout
-    // ─────────────────────────────────────────────────────────────
+    /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
+    public function hookActionAdminControllerSetMedia($params)
+    {
+        $this->getUpdater()->maybePing();
+    }
 
+    /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
+    public function hookActionListModules($params)
+    {
+        return $this->getUpdater()->getNativeModuleList();
+    }
+
+    /** Barra inferior del back-office con el mantenimiento pendiente o en curso */
     public function hookDisplayBackOfficeHeader($params)
     {
-        $enabled = (int) Configuration::get('SCHEDULED_MAINT_ENABLED');
-        $start   = Configuration::get('SCHEDULED_MAINT_DATETIME');
+        foreach ($this->getActiveShops() as $idShop) {
+            $this->applySchedule($idShop);
+        }
 
-        if (!$enabled || empty($start) || strtotime($start) <= time()) {
+        $shops = $this->getContextShops();
+        $idShop = $shops[0];
+        if (!(int) $this->getConf('SCHEDULED_MAINT_ENABLED', $idShop)) {
+            return '';
+        }
+        $start = $this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop);
+        $running = $start && $start <= time();
+        if (!$start || ($running && (int) $this->getConf('PS_SHOP_ENABLE', $idShop) === 1)) {
             return '';
         }
 
-        $startEs   = date('d/m/Y \a \l\a\s H:i', strtotime($start));
-        $moduleUrl = htmlspecialchars(
-            $this->context->link->getAdminLink('AdminModules', true) . '&configure=' . $this->name
-        );
+        $this->context->smarty->assign(array(
+            'sm_running' => $running,
+            'sm_date' => $this->formatDate($running ? $this->getEndTimestamp($idShop) : $start),
+            'sm_url' => $this->getModuleUrl(),
+        ));
 
-        return '
-        <style>
-            #sm_bo_bar {
-                position: fixed; bottom: 0; left: 0; right: 0; z-index: 99999;
-                background: #fff3cd; border-top: 3px solid #ffc107;
-                color: #856404; font-size: 13px; font-family: sans-serif;
-                padding: 7px 20px; display: flex; align-items: center; gap: 12px;
-                box-shadow: 0 -2px 8px rgba(0,0,0,.12);
-            }
-            #sm_bo_bar a { color: #533f03; font-weight: 700; text-decoration: underline; }
-            #sm_bo_bar button {
-                margin-left: auto; background: none; border: none;
-                font-size: 20px; cursor: pointer; color: #856404; line-height: 1; padding: 0;
-            }
-        </style>
-        <div id="sm_bo_bar">
-            ⚠️ <strong>Mantenimiento programado</strong> para el
-            <strong>' . htmlspecialchars($startEs) . '</strong>
-            <a href="' . $moduleUrl . '">Cambiar →</a>
-            <button onclick="this.parentNode.remove()" title="Cerrar">×</button>
-        </div>';
+        return $this->display(__FILE__, 'views/templates/hook/admin_warning.tpl');
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // CONFIGURACIÓN
-    // ─────────────────────────────────────────────────────────────
+    /* ------------------------------------------------------------------ */
+    /* Configuración                                                       */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * URL completa de la configuración. En PS 9 es una ruta de Symfony; en 1.7 y 8, la clásica.
+     */
+    protected function getModuleUrl()
+    {
+        if (version_compare(_PS_VERSION_, '9.0.0', '>=')) {
+            $url = $this->context->link->getAdminLink('AdminModules', true, array(
+                'route' => 'admin_module_configure_action',
+                'module_name' => $this->name,
+            ));
+            if (strpos($url, $this->name) !== false) {
+                return $url;
+            }
+        }
+
+        return Tools::getShopDomainSsl(true) . __PS_BASE_URI__ . basename(_PS_ADMIN_DIR_)
+            . '/index.php?controller=AdminModules&configure=' . $this->name
+            . '&token=' . Tools::getAdminTokenLite('AdminModules');
+    }
 
     public function getContent()
     {
-        $output = '';
+        $updater = $this->getUpdater();
+        $output = $updater->processRequest();
 
-        // Toggle rápido manual
-        if (Tools::getValue('toggle_maintenance')) {
-            $current = (int) Configuration::get('PS_SHOP_ENABLE');
-            Configuration::updateValue('PS_SHOP_ENABLE', $current ? 0 : 1);
-            Tools::redirectAdmin(
-                $this->context->link->getAdminLink('AdminModules', true) . '&configure=' . $this->name
-            );
+        // Por si el módulo se ha actualizado subiendo los archivos por FTP
+        $this->registerModuleHooks();
+
+        $values = null;
+        if (Tools::isSubmit('submitSmClose')) {
+            $output .= $this->setShopOpen(false);
+        } elseif (Tools::isSubmit('submitSmOpen')) {
+            $output .= $this->setShopOpen(true);
+        } elseif (Tools::isSubmit('submitScheduledMaintenance')) {
+            $values = $this->getSubmittedValues();
+            $errors = $this->saveValues($values);
+            if ($errors) {
+                $output .= $this->displayError(implode('<br>', $errors));
+            } else {
+                $output .= $this->displayConfirmation($this->l('Configuración guardada correctamente.'));
+                $values = null;
+            }
         }
 
-        if (Tools::isSubmit('submitScheduledMaintenance')) {
-            $output .= $this->postProcess();
+        foreach ($this->getActiveShops() as $idShop) {
+            $this->applySchedule($idShop);
         }
 
-        return $output . $this->renderConfigPage();
+        $shops = $this->getContextShops();
+        if (count($shops) > 1) {
+            $output .= $this->displayWarning($this->l('Estás configurando varias tiendas a la vez: lo que guardes se aplicará a todas. Los datos que ves son los de la primera.'));
+        }
+
+        $content = $this->renderStatus($shops[0])
+            . $this->renderForm($values === null ? $this->getStoredValues($shops[0]) : $values)
+            . $this->renderCron();
+
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
+
+        return !empty($info['update_available'])
+            ? $output . $panel . $content
+            : $output . $content . $panel;
     }
 
-    protected function postProcess()
+    /** Botones "ahora": abrir o cerrar la tienda a mano */
+    protected function setShopOpen($open)
     {
-        $errors = [];
-
-        $schedEnabled = (int)    Tools::getValue('SCHEDULED_MAINT_ENABLED');
-        $startRaw     = (string) Tools::getValue('SCHEDULED_MAINT_DATETIME_HIDDEN');
-        $endRaw       = (string) Tools::getValue('SCHEDULED_MAINT_END_DATETIME_HIDDEN');
-        $autoDisable  = (int)    Tools::getValue('SCHEDULED_MAINT_AUTO_DISABLE');
-        $ips          = (string) Tools::getValue('SCHEDULED_MAINT_IPS');
-
-        $startTs = $this->parseSpanishDatetime($startRaw);
-        $endTs   = $this->parseSpanishDatetime($endRaw);
-
-        if ($schedEnabled && !$startTs) {
-            $errors[] = $this->l('Debes indicar una fecha y hora de inicio válida.');
-        }
-        if ($schedEnabled && $autoDisable && $endTs && $startTs && $endTs <= $startTs) {
-            $errors[] = $this->l('La fecha de fin debe ser posterior a la de inicio.');
+        foreach ($this->getContextShops() as $idShop) {
+            if ($open) {
+                // Abrir a mano durante un mantenimiento programado lo da por terminado
+                if ($this->getConf('SCHEDULED_MAINT_STATE', $idShop) === self::STATE_RUNNING) {
+                    $this->finishSchedule($idShop);
+                }
+            } else {
+                $this->allowIps($idShop);
+            }
+            $this->setConf('PS_SHOP_ENABLE', $open ? 1 : 0, $idShop);
         }
 
+        return $this->displayConfirmation($open
+            ? $this->l('La tienda está abierta.')
+            : $this->l('La tienda está en mantenimiento.'));
+    }
+
+    protected function getStoredValues($idShop)
+    {
+        $start = $this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop);
+        $end = $this->getTimestamp('SCHEDULED_MAINT_END_DATETIME', $idShop);
+
+        return array(
+            'SCHEDULED_MAINT_ENABLED' => (int) $this->getConf('SCHEDULED_MAINT_ENABLED', $idShop),
+            'SCHEDULED_MAINT_AUTO_DISABLE' => (int) $this->getConf('SCHEDULED_MAINT_AUTO_DISABLE', $idShop),
+            'SCHEDULED_MAINT_IPS' => implode(', ', $this->splitIps($this->getConf('SCHEDULED_MAINT_IPS', $idShop))),
+            'start_date' => $start ? date('d/m/Y', $start) : '',
+            'start_time' => $start ? date('H:i', $start) : '',
+            'end_date' => $end ? date('d/m/Y', $end) : '',
+            'end_time' => $end ? date('H:i', $end) : '',
+        );
+    }
+
+    protected function getSubmittedValues()
+    {
+        return array(
+            'SCHEDULED_MAINT_ENABLED' => (int) Tools::getValue('SCHEDULED_MAINT_ENABLED'),
+            'SCHEDULED_MAINT_AUTO_DISABLE' => (int) Tools::getValue('SCHEDULED_MAINT_AUTO_DISABLE'),
+            'SCHEDULED_MAINT_IPS' => trim((string) Tools::getValue('SCHEDULED_MAINT_IPS')),
+            'start_date' => trim((string) Tools::getValue('sm_start_date')),
+            'start_time' => trim((string) Tools::getValue('sm_start_time')),
+            'end_date' => trim((string) Tools::getValue('sm_end_date')),
+            'end_time' => trim((string) Tools::getValue('sm_end_time')),
+        );
+    }
+
+    /**
+     * @return array errores; vacío si se ha guardado
+     */
+    protected function saveValues(array $values)
+    {
+        $errors = array();
+        $now = time();
+        $enabled = $values['SCHEDULED_MAINT_ENABLED'];
+        $auto = $values['SCHEDULED_MAINT_AUTO_DISABLE'];
+        $start = $this->parseDate($values['start_date'], $values['start_time']);
+        $end = $this->parseDate($values['end_date'], $values['end_time']);
+        $shops = $this->getContextShops();
+
+        if ($start === false) {
+            $errors[] = $this->l('La fecha u hora de inicio no es válida. Usa el formato dd/mm/aaaa y una hora entre 00:00 y 23:59.');
+        }
+        if ($end === false) {
+            $errors[] = $this->l('La fecha u hora de fin no es válida. Usa el formato dd/mm/aaaa y una hora entre 00:00 y 23:59.');
+        }
+
+        $running = $start ? $this->isRunningSince($start, $shops) : false;
+        if ($enabled && !$errors) {
+            if (!$start) {
+                $errors[] = $this->l('Has activado la programación, pero falta la fecha y hora de inicio.');
+            } elseif ($start <= $now && !$running) {
+                $errors[] = $this->l('La hora de inicio ya ha pasado. Pon una futura o, para cerrar la tienda ya, usa el botón «Activar mantenimiento ahora».');
+            }
+            if ($auto && !$end) {
+                $errors[] = $this->l('Has pedido que la tienda se reabra sola, pero falta la fecha y hora de fin.');
+            } elseif ($auto && $start && $end <= $start) {
+                $errors[] = $this->l('La hora de fin debe ser posterior a la de inicio.');
+            } elseif ($auto && $end <= $now) {
+                $errors[] = $this->l('La hora de fin ya ha pasado. Para abrir la tienda ya, usa el botón «Abrir la tienda ahora».');
+            }
+        }
+
+        $ips = $this->splitIps($values['SCHEDULED_MAINT_IPS']);
+        $wrong = array();
+        foreach ($ips as $ip) {
+            if (!$this->isValidIp($ip)) {
+                $wrong[] = Tools::safeOutput($ip);
+            }
+        }
+        if ($wrong) {
+            $errors[] = $this->l('Estas IP no son válidas:') . ' ' . implode(', ', $wrong);
+        }
         if ($errors) {
-            return $this->displayError(implode('<br>', $errors));
+            return $errors;
         }
 
-        Configuration::updateValue('SCHEDULED_MAINT_ENABLED',      $schedEnabled);
-        Configuration::updateValue('SCHEDULED_MAINT_DATETIME',      $startTs ? date('Y-m-d H:i:s', $startTs) : '');
-        Configuration::updateValue('SCHEDULED_MAINT_END_DATETIME',  $endTs   ? date('Y-m-d H:i:s', $endTs)   : '');
-        Configuration::updateValue('SCHEDULED_MAINT_AUTO_DISABLE',  $autoDisable);
-        Configuration::updateValue('SCHEDULED_MAINT_IPS',           pSQL(trim($ips)));
+        // En curso y ya sin hora de fin: la tienda se queda cerrada y no hay nada más que hacer
+        if ($running && !$auto) {
+            $enabled = 0;
+        }
+        foreach ($shops as $idShop) {
+            $this->setConf('SCHEDULED_MAINT_DATETIME', $start ? date('Y-m-d H:i:s', $start) : '', $idShop);
+            $this->setConf('SCHEDULED_MAINT_END_DATETIME', $end ? date('Y-m-d H:i:s', $end) : '', $idShop);
+            $this->setConf('SCHEDULED_MAINT_AUTO_DISABLE', $auto, $idShop);
+            $this->setConf('SCHEDULED_MAINT_IPS', implode(',', $ips), $idShop);
+            $this->setConf('SCHEDULED_MAINT_STATE', $enabled && $running ? self::STATE_RUNNING : '', $idShop);
+            $this->setConf('SCHEDULED_MAINT_ENABLED', $enabled, $idShop);
+            if ($running) {
+                $this->allowIps($idShop);
+            }
+        }
 
-        return $this->displayConfirmation($this->l('Configuración guardada correctamente.'));
+        return array();
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // HELPER: parseo fecha española DD/MM/YYYY HH:MM
-    // ─────────────────────────────────────────────────────────────
-
-    protected function parseSpanishDatetime($str)
+    /** ¿Está en curso en todas estas tiendas el mantenimiento que empezó a esa hora? */
+    protected function isRunningSince($start, array $shops)
     {
-        $str = trim((string) $str);
-        if ($str === '') {
-            return null;
+        foreach ($shops as $idShop) {
+            if ($this->getConf('SCHEDULED_MAINT_STATE', $idShop) !== self::STATE_RUNNING
+                || date('Y-m-d H:i', $this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop)) !== date('Y-m-d H:i', $start)) {
+                return false;
+            }
         }
-        if (preg_match('/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})$/', $str, $m)) {
-            $ts = mktime((int)$m[4], (int)$m[5], 0, (int)$m[2], (int)$m[1], (int)$m[3]);
-            return $ts ?: null;
-        }
-        $ts = strtotime($str);
-        return $ts ?: null;
+
+        return true;
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // RENDER PÁGINA DE CONFIGURACIÓN
-    // ─────────────────────────────────────────────────────────────
-
-    protected function renderConfigPage()
+    /**
+     * @return int|false marca de tiempo, 0 si está vacía o false si no es válida
+     */
+    protected function parseDate($date, $time)
     {
-        $shopEnabled = (int) Configuration::get('PS_SHOP_ENABLE');
-        $startRaw    = Configuration::get('SCHEDULED_MAINT_DATETIME');
-        $endRaw      = Configuration::get('SCHEDULED_MAINT_END_DATETIME');
-        $enabled     = (int) Configuration::get('SCHEDULED_MAINT_ENABLED');
-        $autoDisable = (int) Configuration::get('SCHEDULED_MAINT_AUTO_DISABLE');
-        $ips         = (string) Configuration::get('SCHEDULED_MAINT_IPS');
-
-        $startEs = $startRaw ? date('d/m/Y H:i', strtotime($startRaw)) : '';
-        $endEs   = $endRaw   ? date('d/m/Y H:i', strtotime($endRaw))   : '';
-
-        // Hora servidor en zona Madrid
-        $tz         = new DateTimeZone('Europe/Madrid');
-        $srvNow     = new DateTime('now', $tz);
-        $srvTimeStr = $srvNow->format('d/m/Y H:i:s');
-        $srvOffset  = $srvNow->format('P');
-        $srvTsMs    = $srvNow->getTimestamp() * 1000;
-
-        $hasCountdown = ($enabled && $startRaw && strtotime($startRaw) > time());
-        $countdownMs  = $hasCountdown ? strtotime($startRaw) * 1000 : 0;
-
-        $formAction = htmlspecialchars(
-            $this->context->link->getAdminLink('AdminModules', false)
-            . '&configure=' . $this->name . '&tab_module=' . $this->tab . '&module_name=' . $this->name
-        );
-        $token     = Tools::getAdminTokenLite('AdminModules');
-        $toggleUrl = htmlspecialchars(
-            $this->context->link->getAdminLink('AdminModules', true)
-            . '&configure=' . $this->name . '&toggle_maintenance=1'
-        );
-
-        if ($shopEnabled) {
-            $sBg = '#d4edda'; $sBorder = '#c3e6cb'; $sColor = '#155724';
-            $sText = '✓  Tienda ABIERTA';
-            $tClass = 'btn-danger'; $tText = '🔒  Activar mantenimiento AHORA';
-        } else {
-            $sBg = '#f8d7da'; $sBorder = '#f5c6cb'; $sColor = '#721c24';
-            $sText = '✗  Tienda en MANTENIMIENTO';
-            $tClass = 'btn-success'; $tText = '🔓  Desactivar mantenimiento AHORA';
+        if ($date === '' && $time === '') {
+            return 0;
+        }
+        if (!preg_match('#^(\d{1,2})/(\d{1,2})/(\d{4})$#', $date, $d) || !checkdate((int) $d[2], (int) $d[1], (int) $d[3])) {
+            return false;
+        }
+        if (!preg_match('/^(\d{1,2}):(\d{2})(:\d{2})?$/', $time, $t) || (int) $t[1] > 23 || (int) $t[2] > 59) {
+            return false;
         }
 
-        $chkEnabled = $enabled     ? 'checked' : '';
-        $chkAuto    = $autoDisable ? 'checked' : '';
-        $endStyle   = $autoDisable ? '' : 'display:none';
-
-        ob_start(); ?>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
-<style>
-.sm-wrap{max-width:780px;margin:0 auto}
-.sm-panel{background:#fff;border:1px solid #dde1e6;border-radius:10px;padding:26px 28px;margin-bottom:20px;box-shadow:0 2px 10px rgba(0,0,0,.06)}
-.sm-panel h3{margin:0 0 18px;font-size:15px;font-weight:700;color:#2c3e50;border-bottom:2px solid #f0f2f5;padding-bottom:11px}
-.sm-clock{background:linear-gradient(135deg,#1a1a2e,#0f3460);color:#fff;border-radius:10px;padding:18px 24px;margin-bottom:18px;display:flex;align-items:center;gap:20px}
-.sm-clock-emoji{font-size:38px;line-height:1}
-.sm-clock-lbl{font-size:11px;text-transform:uppercase;letter-spacing:1.5px;opacity:.6;margin-bottom:3px}
-.sm-clock-time{font-size:28px;font-weight:800;letter-spacing:2px;font-family:monospace;color:#e0f7ff}
-.sm-clock-tz{font-size:12px;opacity:.55;margin-top:3px}
-.sm-status{display:flex;align-items:center;gap:14px;padding:13px 18px;border-radius:8px;margin-bottom:16px;flex-wrap:wrap;background:<?php echo $sBg ?>;border:1px solid <?php echo $sBorder ?>}
-.sm-status-text{font-size:15px;font-weight:800;color:<?php echo $sColor ?>}
-.sm-cd{background:#fffbea;border:1px solid #ffe08a;border-radius:8px;padding:10px 16px;margin-bottom:16px;font-size:13px;display:flex;align-items:center;gap:10px}
-.sm-cd-val{font-family:monospace;font-size:15px;font-weight:800;color:#7d5a00}
-.sm-row{margin-bottom:18px}
-.sm-row>label{display:block;font-weight:700;font-size:13px;color:#444;margin-bottom:7px}
-.sm-help{font-size:12px;color:#999;margin-top:4px}
-.sm-picker-wrap{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.sm-picker-input{width:210px;padding:9px 12px;border:2px solid #dde1e6;border-radius:7px;font-size:14px;font-family:monospace;letter-spacing:.5px;background:#fff;cursor:pointer;transition:border-color .2s}
-.sm-picker-input:focus{border-color:#25b9d7;outline:none}
-.sm-picker-input::placeholder{color:#bbb;font-family:inherit;letter-spacing:0}
-.sm-sw-row{display:flex;align-items:center;gap:12px;margin-bottom:6px}
-.sm-toggle{position:relative;display:inline-block;width:50px;height:26px;flex-shrink:0}
-.sm-toggle input{opacity:0;width:0;height:0}
-.sm-slider{position:absolute;cursor:pointer;inset:0;background:#ccc;border-radius:26px;transition:.3s}
-.sm-slider:before{content:"";position:absolute;height:20px;width:20px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.3s;box-shadow:0 1px 4px rgba(0,0,0,.2)}
-.sm-toggle input:checked+.sm-slider{background:#25b9d7}
-.sm-toggle input:checked+.sm-slider:before{transform:translateX(24px)}
-.sm-sw-label{font-weight:700;font-size:13px;color:#444}
-.sm-textarea{width:100%;max-width:400px;padding:9px 12px;border:2px solid #dde1e6;border-radius:7px;font-size:13px;resize:vertical}
-.sm-textarea:focus{border-color:#25b9d7;outline:none}
-.flatpickr-calendar{border-radius:10px!important;box-shadow:0 8px 30px rgba(0,0,0,.18)!important}
-.flatpickr-time input{font-size:20px!important;font-weight:700}
-</style>
-
-<div class="sm-wrap">
-
-    <div class="sm-clock">
-        <span class="sm-clock-emoji">🖥️</span>
-        <div>
-            <div class="sm-clock-lbl">Hora actual del servidor</div>
-            <div class="sm-clock-time" id="sm_srv_clock"><?php echo htmlspecialchars($srvTimeStr) ?></div>
-            <div class="sm-clock-tz">Europe/Madrid &nbsp;·&nbsp; UTC<?php echo htmlspecialchars($srvOffset) ?></div>
-        </div>
-    </div>
-
-    <div class="sm-status">
-        <span class="sm-status-text"><?php echo htmlspecialchars($sText) ?></span>
-        <a href="<?php echo $toggleUrl ?>" class="btn <?php echo $tClass ?> btn-sm"
-           onclick="return confirm('¿Confirmas el cambio de estado?')">
-            <?php echo htmlspecialchars($tText) ?>
-        </a>
-    </div>
-
-    <?php if ($hasCountdown): ?>
-    <div class="sm-cd">⏳ Próximo mantenimiento en: <span class="sm-cd-val" id="sm_cd_val">…</span></div>
-    <?php endif ?>
-
-    <form method="post" action="<?php echo $formAction ?>&token=<?php echo $token ?>">
-        <input type="hidden" name="token" value="<?php echo $token ?>">
-
-        <div class="sm-panel">
-            <h3>⚙️ Programar mantenimiento automático</h3>
-
-            <div class="sm-row">
-                <div class="sm-sw-row">
-                    <label class="sm-toggle">
-                        <input type="checkbox" name="SCHEDULED_MAINT_ENABLED" value="1" <?php echo $chkEnabled ?>>
-                        <span class="sm-slider"></span>
-                    </label>
-                    <span class="sm-sw-label">Activar programación automática</span>
-                </div>
-                <div class="sm-help">Si está desactivado, no se realizará ninguna acción automática.</div>
-            </div>
-
-            <div class="sm-row">
-                <label>📅 Fecha y hora de <strong>inicio</strong></label>
-                <div class="sm-picker-wrap">
-                    <input type="text" id="sm_start_vis" class="sm-picker-input"
-                           placeholder="DD/MM/AAAA HH:MM"
-                           value="<?php echo htmlspecialchars($startEs) ?>"
-                           autocomplete="off" readonly>
-                    <input type="hidden" name="SCHEDULED_MAINT_DATETIME_HIDDEN"
-                           id="sm_start_hid" value="<?php echo htmlspecialchars($startEs) ?>">
-                    <button type="button" class="btn btn-default btn-sm"
-                            onclick="smClear('sm_start_vis','sm_start_hid')">✕ Borrar</button>
-                </div>
-                <div class="sm-help">La tienda entrará en mantenimiento exactamente a esta hora.</div>
-            </div>
-
-            <div class="sm-row">
-                <div class="sm-sw-row">
-                    <label class="sm-toggle">
-                        <input type="checkbox" name="SCHEDULED_MAINT_AUTO_DISABLE" value="1"
-                               id="sm_auto_chk" <?php echo $chkAuto ?>>
-                        <span class="sm-slider"></span>
-                    </label>
-                    <span class="sm-sw-label">Reabrir la tienda automáticamente al terminar</span>
-                </div>
-                <div class="sm-help">Si está activo, la tienda se reabrirá sola en la fecha de fin.</div>
-            </div>
-
-            <div class="sm-row" id="sm_end_row" style="<?php echo $endStyle ?>">
-                <label>📅 Fecha y hora de <strong>fin</strong></label>
-                <div class="sm-picker-wrap">
-                    <input type="text" id="sm_end_vis" class="sm-picker-input"
-                           placeholder="DD/MM/AAAA HH:MM"
-                           value="<?php echo htmlspecialchars($endEs) ?>"
-                           autocomplete="off" readonly>
-                    <input type="hidden" name="SCHEDULED_MAINT_END_DATETIME_HIDDEN"
-                           id="sm_end_hid" value="<?php echo htmlspecialchars($endEs) ?>">
-                    <button type="button" class="btn btn-default btn-sm"
-                            onclick="smClear('sm_end_vis','sm_end_hid')">✕ Borrar</button>
-                </div>
-                <div class="sm-help">La tienda se reabrirá automáticamente a esta hora.</div>
-            </div>
-
-            <div class="sm-row">
-                <label>🔐 IPs permitidas durante el mantenimiento</label>
-                <textarea name="SCHEDULED_MAINT_IPS" class="sm-textarea" rows="3"
-                          placeholder="192.168.1.1, 10.0.0.1"><?php echo htmlspecialchars($ips) ?></textarea>
-                <div class="sm-help">Separadas por comas. Vacío = no modificar configuración actual de PrestaShop.</div>
-            </div>
-
-            <div style="padding-top:6px">
-                <button type="submit" name="submitScheduledMaintenance" class="btn btn-primary btn-lg">
-                    💾 Guardar
-                </button>
-            </div>
-        </div>
-
-        <?php
-        $cronToken = Configuration::get('SCHEDULED_MAINT_CRON_TOKEN');
-        if (empty($cronToken)) {
-            $cronToken = bin2hex(random_bytes(16));
-            Configuration::updateValue('SCHEDULED_MAINT_CRON_TOKEN', $cronToken);
-        }
-        $baseUrl = Tools::getShopDomainSsl(true) . __PS_BASE_URI__;
-        $cronUrl = $baseUrl . 'modules/scheduledmaintenance/cron.php?token=' . $cronToken;
-        ?>
-        <div class="sm-panel" style="background:#f8f9fa;font-size:13px;color:#666;line-height:1.7">
-            <h3>ℹ️ Cron job (opcional pero recomendado)</h3>
-            <p>
-                El módulo funciona <strong>sin cron</strong>: se activa en la primera visita al frontend
-                cuando se cumple la hora programada.<br>
-                Si la tienda no tiene visitas a esa hora exacta (ej: mantenimiento a las 3:00 AM),
-                el cron garantiza la activación puntual.
-            </p>
-
-            <p style="margin-bottom:6px"><strong>URL del cron (token ya configurado):</strong></p>
-            <code style="display:block;background:#fff;border:1px solid #ddd;padding:9px 13px;border-radius:6px;word-break:break-all;font-size:12px;margin-bottom:14px">
-                <?php echo htmlspecialchars($cronUrl) ?>
-            </code>
-
-            <p style="margin-bottom:6px"><strong>Configurar en crontab — cada minuto, con wget:</strong></p>
-            <code style="display:block;background:#fff;border:1px solid #ddd;padding:9px 13px;border-radius:6px;word-break:break-all;font-size:12px;margin-bottom:14px">
-                * * * * * wget -q -O /dev/null "<?php echo htmlspecialchars($cronUrl) ?>"
-            </code>
-
-            <p style="margin-bottom:6px"><strong>Alternativa con curl:</strong></p>
-            <code style="display:block;background:#fff;border:1px solid #ddd;padding:9px 13px;border-radius:6px;word-break:break-all;font-size:12px">
-                * * * * * curl -s -o /dev/null "<?php echo htmlspecialchars($cronUrl) ?>"
-            </code>
-        </div>
-    </form>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-<script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/es.js"></script>
-<script>
-(function(){
-    var cfg = {
-        locale:'es', enableTime:true, dateFormat:'d/m/Y H:i',
-        time_24hr:true, minuteIncrement:1, allowInput:false, disableMobile:true,
-        onClose:function(s,str,inst){
-            document.getElementById(inst.element.id==='sm_start_vis'?'sm_start_hid':'sm_end_hid').value=str;
-        }
-    };
-    flatpickr('#sm_start_vis',cfg);
-    flatpickr('#sm_end_vis',cfg);
-
-    document.getElementById('sm_auto_chk').addEventListener('change',function(){
-        document.getElementById('sm_end_row').style.display=this.checked?'':'none';
-    });
-
-    window.smClear=function(v,h){
-        var fp=document.getElementById(v)._flatpickr;
-        if(fp)fp.clear();
-        document.getElementById(v).value='';
-        document.getElementById(h).value='';
-    };
-
-    // Reloj servidor sincronizado
-    var base=<?php echo (int)$srvTsMs ?>, ref=Date.now();
-    function tick(){
-        var now=new Date(base+(Date.now()-ref));
-        var p=function(n){return String(n).padStart(2,'0')};
-        document.getElementById('sm_srv_clock').textContent=
-            p(now.getDate())+'/'+p(now.getMonth()+1)+'/'+now.getFullYear()+
-            ' '+p(now.getHours())+':'+p(now.getMinutes())+':'+p(now.getSeconds());
+        return mktime((int) $t[1], (int) $t[2], 0, (int) $d[2], (int) $d[1], (int) $d[3]);
     }
-    setInterval(tick,1000); tick();
 
-    <?php if($hasCountdown): ?>
-    var tgt=<?php echo (int)$countdownMs ?>;
-    function cd(){
-        var diff=Math.floor((tgt-(base+(Date.now()-ref)))/1000);
-        var el=document.getElementById('sm_cd_val'); if(!el)return;
-        if(diff<=0){el.textContent='¡Activando mantenimiento!';return;}
-        var d=Math.floor(diff/86400),h=Math.floor(diff%86400/3600),
-            m=Math.floor(diff%3600/60),s=diff%60;
-        var p=function(n){return String(n).padStart(2,'0')};
-        el.textContent=(d?d+'d ':'')+p(h)+'h '+p(m)+'m '+p(s)+'s';
+    /* ------------------------------------------------------------------ */
+    /* Pantallas                                                           */
+    /* ------------------------------------------------------------------ */
+
+    protected function renderStatus($idShop)
+    {
+        $now = time();
+        $enabled = (int) $this->getConf('SCHEDULED_MAINT_ENABLED', $idShop);
+        $isOpen = (int) $this->getConf('PS_SHOP_ENABLE', $idShop) === 1;
+        $start = $this->getTimestamp('SCHEDULED_MAINT_DATETIME', $idShop);
+        $end = $this->getEndTimestamp($idShop);
+
+        $target = 0;
+        $running = false;
+        if ($enabled && $start > $now) {
+            $target = $start;
+        } elseif ($enabled && !$isOpen && $end > $now) {
+            $target = $end;
+            $running = true;
+        }
+
+        $this->context->smarty->assign(array(
+            'sm_action' => $this->getModuleUrl(),
+            'sm_open' => $isOpen,
+            'sm_running' => $running,
+            'sm_target' => $target,
+            'sm_target_text' => $this->formatDate($target),
+            'sm_end_text' => $enabled && !$running ? $this->formatDate($end) : '',
+            'sm_now' => $now,
+            'sm_now_text' => date('d/m/Y H:i:s', $now),
+            'sm_offset' => (int) date('Z', $now),
+            'sm_timezone' => date_default_timezone_get(),
+        ));
+
+        return $this->display(__FILE__, 'views/templates/admin/status.tpl');
     }
-    setInterval(cd,1000); cd();
-    <?php endif ?>
-})();
-</script>
-<?php
-        return ob_get_clean();
+
+    protected function renderDateField($name, $date, $time)
+    {
+        $this->context->smarty->assign(array(
+            'sm_field' => $name,
+            'sm_field_date' => $date,
+            'sm_field_time' => $time,
+        ));
+
+        return $this->display(__FILE__, 'views/templates/admin/date_field.tpl');
+    }
+
+    protected function renderForm(array $values)
+    {
+        $this->context->controller->addJqueryUI('ui.datepicker');
+
+        $switch = array(
+            array('id' => 'on', 'value' => 1, 'label' => $this->l('Sí')),
+            array('id' => 'off', 'value' => 0, 'label' => $this->l('No')),
+        );
+        $form = array('form' => array(
+            'legend' => array('title' => $this->l('Programar mantenimiento'), 'icon' => 'icon-calendar'),
+            'input' => array(
+                array(
+                    'type' => 'switch',
+                    'label' => $this->l('Activar la programación'),
+                    'name' => 'SCHEDULED_MAINT_ENABLED',
+                    'is_bool' => true,
+                    'values' => $switch,
+                    'desc' => $this->l('Si está en No, la tienda no se cierra ni se abre sola.'),
+                ),
+                array(
+                    'type' => 'html',
+                    'label' => $this->l('Inicio'),
+                    'name' => 'sm_start',
+                    'html_content' => $this->renderDateField('sm_start', $values['start_date'], $values['start_time']),
+                    'desc' => $this->l('La tienda entra en mantenimiento a esta hora.'),
+                ),
+                array(
+                    'type' => 'switch',
+                    'label' => $this->l('Reabrir la tienda al terminar'),
+                    'name' => 'SCHEDULED_MAINT_AUTO_DISABLE',
+                    'is_bool' => true,
+                    'values' => $switch,
+                    'desc' => $this->l('Si está en No, tendrás que abrir la tienda a mano.'),
+                ),
+                array(
+                    'type' => 'html',
+                    'label' => $this->l('Fin'),
+                    'name' => 'sm_end',
+                    'html_content' => $this->renderDateField('sm_end', $values['end_date'], $values['end_time']),
+                    'desc' => $this->l('La tienda se reabre a esta hora.'),
+                ),
+                array(
+                    'type' => 'textarea',
+                    'label' => $this->l('IP que pueden entrar durante el mantenimiento'),
+                    'name' => 'SCHEDULED_MAINT_IPS',
+                    'rows' => 3,
+                    'desc' => $this->l('Separadas por comas. Se añaden a las que ya tengas permitidas en PrestaShop, sin quitar ninguna.')
+                        . ' ' . $this->l('Tu IP actual es') . ' ' . Tools::safeOutput(Tools::getRemoteAddr()) . '.',
+                ),
+            ),
+            'submit' => array('title' => $this->l('Guardar'), 'name' => 'submitScheduledMaintenance'),
+        ));
+
+        $helper = new HelperForm();
+        $helper->module = $this;
+        $helper->name_controller = $this->name;
+        $helper->currentIndex = $this->getModuleUrl();
+        $helper->token = '';
+        $helper->show_toolbar = false;
+        $helper->submit_action = 'submitScheduledMaintenance';
+        $helper->default_form_language = (int) $this->context->language->id;
+        $helper->fields_value = array(
+            'SCHEDULED_MAINT_ENABLED' => $values['SCHEDULED_MAINT_ENABLED'],
+            'SCHEDULED_MAINT_AUTO_DISABLE' => $values['SCHEDULED_MAINT_AUTO_DISABLE'],
+            'SCHEDULED_MAINT_IPS' => $values['SCHEDULED_MAINT_IPS'],
+            'sm_start' => '',
+            'sm_end' => '',
+        );
+
+        return $helper->generateForm(array($form));
+    }
+
+    protected function renderCron()
+    {
+        $this->context->smarty->assign('sm_cron_url', $this->context->link->getModuleLink($this->name, 'cron', array('token' => $this->getCronToken()), true));
+
+        return $this->display(__FILE__, 'views/templates/admin/cron.tpl');
     }
 }
